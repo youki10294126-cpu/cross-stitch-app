@@ -1,17 +1,41 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { type DmcColor } from './data/dmcColors';
-import { quantizeAndMatchDmc, type StitchSummary } from './utils/colorMatch';
+import { loadFullDmcPalette, quantizeAndMatchDmc, type StitchSummary } from './utils/colorMatch';
+
+const CM_PER_STITCH_BY_COUNT: Record<number, number> = {
+  11: 1.7,
+  14: 1.4,
+  16: 1.2,
+  18: 1.1,
+};
+
+function calcSkeins(stitchCount: number, fabricCount: number, strands: number): number {
+  const cmPerStitch = CM_PER_STITCH_BY_COUNT[fabricCount] ?? 1.4;
+  // DMC 1束 = 8m(800cm) × 6本どり → strands本どりでの使用可能長さ(cm)
+  const usableCmPerSkein = (800 * 6) / strands;
+  // 糸始末などの余裕として1.2倍を見積もる
+  return Math.max(1, Math.ceil((stitchCount * cmPerStitch * 1.2) / usableCmPerSkein));
+}
 
 export default function App() {
   const [imageSrc, setImageSrc] = useState<string | null>(null);
   const [gridWidth, setGridWidth] = useState<number>(50);
   const [maxColors, setMaxColors] = useState<number>(16);
+  const [fabricCount, setFabricCount] = useState<number>(14);
+  const [strands, setStrands] = useState<number>(2);
+  const [paletteCount, setPaletteCount] = useState<number>(63);
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [showSymbols, setShowSymbols] = useState<boolean>(true);
   const [gridSizeInfo, setGridSizeInfo] = useState<{ w: number; h: number } | null>(null);
   const [patternCells, setPatternCells] = useState<DmcColor[]>([]);
   const [summaries, setSummaries] = useState<StitchSummary[]>([]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    loadFullDmcPalette().then((count) => {
+      setPaletteCount(count);
+    });
+  }, []);
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -104,9 +128,17 @@ export default function App() {
       }
     };
     img.src = imageSrc;
-  }, [imageSrc, gridWidth, maxColors, showGrid, showSymbols]);
+  }, [imageSrc, gridWidth, maxColors, paletteCount, showGrid, showSymbols]);
 
-  // 図案（目盛り付き）＋ DMC糸リストを1枚のPNG画像として書き出す
+  const widthCm = gridSizeInfo ? ((gridSizeInfo.w / fabricCount) * 2.54).toFixed(1) : '0';
+  const heightCm = gridSizeInfo ? ((gridSizeInfo.h / fabricCount) * 2.54).toFixed(1) : '0';
+  const fabricWithMarginW = gridSizeInfo ? (Number(widthCm) + 10).toFixed(1) : '0';
+  const fabricWithMarginH = gridSizeInfo ? (Number(heightCm) + 10).toFixed(1) : '0';
+  const totalSkeins = summaries.reduce(
+    (sum, item) => sum + calcSkeins(item.count, fabricCount, strands),
+    0
+  );
+
   const handleDownloadPng = () => {
     if (!gridSizeInfo || patternCells.length === 0) return;
 
@@ -116,7 +148,7 @@ export default function App() {
     const chartH = h * cellSize;
 
     const pad = 36;
-    const headerH = 56;
+    const headerH = 74;
     const rulerPad = 28;
     const legendCols = chartW >= 720 ? 3 : 2;
     const legendRows = Math.ceil(summaries.length / legendCols);
@@ -124,7 +156,7 @@ export default function App() {
     const legendHeaderH = 40;
     const legendH = legendHeaderH + legendRows * rowH + 24;
 
-    const totalW = Math.max(chartW + rulerPad + pad * 2, 640);
+    const totalW = Math.max(chartW + rulerPad + pad * 2, 680);
     const totalH = pad + headerH + rulerPad + chartH + 24 + legendH + pad;
 
     const exportCanvas = document.createElement('canvas');
@@ -133,28 +165,30 @@ export default function App() {
     const ctx = exportCanvas.getContext('2d');
     if (!ctx) return;
 
-    // 白背景
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, totalW, totalH);
 
-    // タイトル・サイズ情報
     ctx.fillStyle = '#111111';
     ctx.font = 'bold 20px sans-serif';
     ctx.fillText('クロスステッチ図案', pad, pad + 20);
 
     ctx.fillStyle = '#555555';
-    ctx.font = '14px sans-serif';
+    ctx.font = '13px sans-serif';
     ctx.fillText(
-      `サイズ: 横 ${w} 目 × 縦 ${h} 目（計 ${w * h} ステッチ / 使用 ${summaries.length} 色）`,
+      `目数: 横${w} × 縦${h}（計${w * h}目 / ${summaries.length}色 / 計${totalSkeins}束）`,
       pad,
       pad + 44
+    );
+    ctx.fillText(
+      `布(${fabricCount}ct / ${strands}本どり): 仕上がり約 ${widthCm} × ${heightCm} cm（余白+5cm推奨: ${fabricWithMarginW} × ${fabricWithMarginH} cm）`,
+      pad,
+      pad + 64
     );
 
     const chartX = pad + rulerPad;
     const chartY = pad + headerH + rulerPad;
     const symbolMap = new Map(summaries.map((s) => [s.dmc.code, s.symbol]));
 
-    // ドットと記号の描画
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.font = `bold ${Math.max(10, Math.floor(cellSize * 0.62))}px sans-serif`;
@@ -177,7 +211,6 @@ export default function App() {
       }
     }
 
-    // グリッド線
     for (let x = 0; x <= w; x++) {
       ctx.beginPath();
       ctx.moveTo(chartX + x * cellSize, chartY);
@@ -195,7 +228,6 @@ export default function App() {
       ctx.stroke();
     }
 
-    // 10目ごとの目盛り数字（上・左）
     ctx.fillStyle = '#333333';
     ctx.font = 'bold 11px sans-serif';
     ctx.textAlign = 'center';
@@ -209,7 +241,6 @@ export default function App() {
       ctx.fillText(String(y), chartX - 6, chartY + y * cellSize);
     }
 
-    // 下部にDMC糸リストを描画
     const legendY = chartY + chartH + 28;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
@@ -223,22 +254,20 @@ export default function App() {
       const row = Math.floor(idx / legendCols);
       const x = pad + col * colW;
       const y = legendY + legendHeaderH + row * rowH;
+      const skeins = calcSkeins(item.count, fabricCount, strands);
 
-      // 記号
       ctx.fillStyle = '#111111';
       ctx.font = 'bold 13px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(item.symbol, x + 10, y + 10);
 
-      // 色見本
       ctx.fillStyle = `rgb(${item.dmc.r}, ${item.dmc.g}, ${item.dmc.b})`;
       ctx.fillRect(x + 24, y + 1, 18, 18);
       ctx.strokeStyle = '#666666';
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 24, y + 1, 18, 18);
 
-      // DMC番号・色名・目数
       ctx.fillStyle = '#111111';
       ctx.font = 'bold 13px sans-serif';
       ctx.textAlign = 'left';
@@ -246,7 +275,7 @@ export default function App() {
 
       ctx.fillStyle = '#555555';
       ctx.font = '12px sans-serif';
-      ctx.fillText(`${item.dmc.name} (${item.count}目)`, x + 98, y + 10);
+      ctx.fillText(`${item.count}目 / ${skeins}束`, x + 102, y + 10);
     });
 
     const link = document.createElement('a');
@@ -256,10 +285,15 @@ export default function App() {
   };
 
   return (
-    <div style={{ maxWidth: 1100, margin: '0 auto', padding: 24, fontFamily: 'sans-serif' }}>
-      <h1 style={{ fontSize: 22, marginBottom: 16 }}>クロスステッチ図案メーカー</h1>
+    <div style={{ maxWidth: 1120, margin: '0 auto', padding: 24, fontFamily: 'sans-serif' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+        <h1 style={{ fontSize: 22, margin: 0 }}>クロスステッチ図案メーカー</h1>
+        <span style={{ fontSize: 12, padding: '3px 8px', background: '#1e3a8a', color: '#bfdbfe', borderRadius: 12 }}>
+          DMC {paletteCount}色対応
+        </span>
+      </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center', marginBottom: 20 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center', marginBottom: 16 }}>
         <input type="file" accept="image/*" onChange={handleFileChange} />
 
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -286,7 +320,25 @@ export default function App() {
           />
         </label>
 
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          布:
+          <select value={fabricCount} onChange={(e) => setFabricCount(Number(e.target.value))}>
+            <option value={11}>11ct（大きめ）</option>
+            <option value={14}>14ct（標準）</option>
+            <option value={16}>16ct（やや細かめ）</option>
+            <option value={18}>18ct（細かめ）</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          糸:
+          <select value={strands} onChange={(e) => setStrands(Number(e.target.value))}>
+            <option value={2}>2本どり</option>
+            <option value={3}>3本どり</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} />
           グリッド線
         </label>
@@ -332,9 +384,18 @@ export default function App() {
       </div>
 
       {gridSizeInfo && (
-        <p style={{ fontSize: 14, color: '#ccc', marginBottom: 12 }}>
-          サイズ: 横 {gridSizeInfo.w} 目 × 縦 {gridSizeInfo.h} 目（計 {gridSizeInfo.w * gridSizeInfo.h} ステッチ / 使用 {summaries.length} 色）
-        </p>
+        <div style={{ fontSize: 14, color: '#ddd', marginBottom: 16, lineHeight: 1.7 }}>
+          <div>
+            目数: 横 <strong>{gridSizeInfo.w}</strong> 目 × 縦 <strong>{gridSizeInfo.h}</strong> 目
+            （計 {gridSizeInfo.w * gridSizeInfo.h} ステッチ / 使用 {summaries.length} 色 / 合計 <strong>{totalSkeins}束</strong>）
+          </div>
+          <div>
+            仕上がりサイズ（{fabricCount}ct）: 約 <strong>{widthCm} × {heightCm} cm</strong>
+            <span style={{ color: '#aaa', marginLeft: 10 }}>
+              （周囲+5cm余白込みの推奨布サイズ: {fabricWithMarginW} × {fabricWithMarginH} cm）
+            </span>
+          </div>
+        </div>
       )}
 
       {imageSrc ? (
@@ -343,7 +404,7 @@ export default function App() {
             <canvas ref={canvasRef} style={{ display: 'block' }} />
           </div>
 
-          <div style={{ minWidth: 260, flex: '1 1 260px' }}>
+          <div style={{ minWidth: 300, flex: '1 1 300px' }}>
             <h2 style={{ fontSize: 16, marginBottom: 8 }}>使用するDMC刺繍糸リスト</h2>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead>
@@ -352,37 +413,42 @@ export default function App() {
                   <th style={{ padding: '6px 4px' }}>色</th>
                   <th style={{ padding: '6px 4px' }}>DMC番号</th>
                   <th style={{ padding: '6px 4px', textAlign: 'right' }}>目数</th>
+                  <th style={{ padding: '6px 4px', textAlign: 'right' }}>必要束数</th>
                 </tr>
               </thead>
               <tbody>
-                {summaries.map((item) => (
-                  <tr key={item.dmc.code} style={{ borderBottom: '1px solid #333' }}>
-                    <td style={{ padding: '6px 4px', fontWeight: 'bold' }}>{item.symbol}</td>
-                    <td style={{ padding: '6px 4px' }}>
-                      <span
-                        style={{
-                          display: 'inline-block',
-                          width: 18,
-                          height: 18,
-                          backgroundColor: `rgb(${item.dmc.r}, ${item.dmc.g}, ${item.dmc.b})`,
-                          border: '1px solid #888',
-                          verticalAlign: 'middle',
-                        }}
-                      />
-                    </td>
-                    <td style={{ padding: '6px 4px' }}>
-                      <strong>{item.dmc.code}</strong>{' '}
-                      <span style={{ color: '#aaa', fontSize: 12 }}>{item.dmc.name}</span>
-                    </td>
-                    <td style={{ padding: '6px 4px', textAlign: 'right' }}>{item.count}</td>
-                  </tr>
-                ))}
+                {summaries.map((item) => {
+                  const skeins = calcSkeins(item.count, fabricCount, strands);
+                  return (
+                    <tr key={item.dmc.code} style={{ borderBottom: '1px solid #333' }}>
+                      <td style={{ padding: '6px 4px', fontWeight: 'bold' }}>{item.symbol}</td>
+                      <td style={{ padding: '6px 4px' }}>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            width: 18,
+                            height: 18,
+                            backgroundColor: `rgb(${item.dmc.r}, ${item.dmc.g}, ${item.dmc.b})`,
+                            border: '1px solid #888',
+                            verticalAlign: 'middle',
+                          }}
+                        />
+                      </td>
+                      <td style={{ padding: '6px 4px' }}>
+                        <strong>{item.dmc.code}</strong>{' '}
+                        <span style={{ color: '#aaa', fontSize: 12 }}>{item.dmc.name}</span>
+                      </td>
+                      <td style={{ padding: '6px 4px', textAlign: 'right' }}>{item.count}</td>
+                      <td style={{ padding: '6px 4px', textAlign: 'right', fontWeight: 'bold' }}>{skeins}束</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </div>
       ) : (
-        <p style={{ color: '#888' }}>イラスト画像（PNG / JPG）を選ぶと、DMC刺繍糸の色番号に自動変換された図案が表示されます。</p>
+        <p style={{ color: '#888' }}>イラスト画像（PNG / JPG）を選ぶと、DMC全489色から最適な色番号へ自動変換された図案が表示されます。</p>
       )}
     </div>
   );

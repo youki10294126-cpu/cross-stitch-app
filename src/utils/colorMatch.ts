@@ -12,8 +12,12 @@ export interface StitchPatternResult {
 }
 
 const SYMBOLS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz★▲●■◆▼';
+const FULL_DMC_URL =
+  'https://cdn.jsdelivr.net/gh/makebead/craft-color-codes@main/data/json/dmc-floss.json';
 
-// RGB を人間の視覚に近い CIELAB (L*a*b*) 色空間へ変換
+let activePalette: DmcColor[] = DMC_COLORS;
+let activeLabs: { dmc: DmcColor; lab: [number, number, number] }[] = [];
+
 function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   let sr = r / 255;
   let sg = g / 255;
@@ -28,24 +32,49 @@ function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const z = (sr * 0.0193 + sg * 0.1192 + sb * 0.9505) / 1.08883;
 
   const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
-  const fx = f(x);
-  const fy = f(y);
-  const fz = f(z);
-
-  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+  return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
 }
 
-const DMC_LABS = DMC_COLORS.map((c) => ({
-  dmc: c,
-  lab: rgbToLab(c.r, c.g, c.b),
-}));
+function rebuildLabCache(palette: DmcColor[]) {
+  activePalette = palette;
+  activeLabs = palette.map((c) => ({
+    dmc: c,
+    lab: rgbToLab(c.r, c.g, c.b),
+  }));
+}
+
+rebuildLabCache(DMC_COLORS);
+
+// DMC全489色データをオンラインから読み込む
+export async function loadFullDmcPalette(): Promise<number> {
+  try {
+    const res = await fetch(FULL_DMC_URL);
+    if (!res.ok) return activePalette.length;
+    const data = (await res.json()) as {
+      colors?: { code: string; name: string; rgb: [number, number, number] }[];
+    };
+    if (Array.isArray(data.colors) && data.colors.length > 0) {
+      const fullColors: DmcColor[] = data.colors.map((c) => ({
+        code: c.code,
+        name: c.name,
+        r: c.rgb[0],
+        g: c.rgb[1],
+        b: c.rgb[2],
+      }));
+      rebuildLabCache(fullColors);
+    }
+  } catch {
+    // オフライン時は内蔵の標準63色をそのまま使用
+  }
+  return activePalette.length;
+}
 
 function findNearestDmc(r: number, g: number, b: number): DmcColor {
   const [l1, a1, b1] = rgbToLab(r, g, b);
-  let best = DMC_LABS[0].dmc;
+  let best = activeLabs[0].dmc;
   let minDist = Infinity;
 
-  for (const item of DMC_LABS) {
+  for (const item of activeLabs) {
     const [l2, a2, b2] = item.lab;
     const dist = (l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2;
     if (dist < minDist) {
@@ -72,7 +101,6 @@ export function quantizeAndMatchDmc(
     }
   }
 
-  // k-means法で色数を maxColors 色以内に減色
   const k = Math.min(maxColors, pixels.length);
   const step = Math.max(1, Math.floor(pixels.length / k));
   const centroids: [number, number, number][] = [];
@@ -117,7 +145,6 @@ export function quantizeAndMatchDmc(
     }
   }
 
-  // 各グループを代表色から最も近いDMC刺繍糸へ変換
   const centroidDmc = centroids.map(([r, g, b]) => findNearestDmc(r, g, b));
   const cells: DmcColor[] = new Array(pixels.length);
   const countMap = new Map<string, { dmc: DmcColor; count: number }>();
