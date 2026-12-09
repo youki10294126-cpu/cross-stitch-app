@@ -1,6 +1,21 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type MouseEvent,
+} from 'react';
 import { type DmcColor } from './data/dmcColors';
-import { loadFullDmcPalette, quantizeAndMatchDmc, type StitchSummary } from './utils/colorMatch';
+import {
+  getActiveDmcPalette,
+  loadFullDmcPalette,
+  quantizeAndMatchDmc,
+  type StitchSummary,
+} from './utils/colorMatch';
+
+const SYMBOLS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz★▲●■◆▼';
 
 const CM_PER_STITCH_BY_COUNT: Record<number, number> = {
   11: 1.7,
@@ -28,9 +43,16 @@ export default function App() {
   const [showSymbols, setShowSymbols] = useState<boolean>(true);
   const [gridSizeInfo, setGridSizeInfo] = useState<{ w: number; h: number } | null>(null);
   const [patternCells, setPatternCells] = useState<DmcColor[]>([]);
-  const [summaries, setSummaries] = useState<StitchSummary[]>([]);
+  const [undoStack, setUndoStack] = useState<DmcColor[][]>([]);
+
+  // ハイライト＆ペン修正用の状態
+  const [highlightCode, setHighlightCode] = useState<string | null>(null);
+  const [isEditMode, setIsEditMode] = useState<boolean>(false);
+  const [brushDmc, setBrushDmc] = useState<DmcColor | null>(null);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isPaintingRef = useRef<boolean>(false);
 
   useEffect(() => {
     loadFullDmcPalette().then((count) => {
@@ -62,12 +84,9 @@ export default function App() {
     if (file) loadImageFile(file);
   };
 
+  // 画像からドット絵＆DMC変換を実行
   useEffect(() => {
     if (!imageSrc) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
 
     const img = new Image();
     img.onload = () => {
@@ -83,64 +102,163 @@ export default function App() {
       offCtx.drawImage(img, 0, 0, gridWidth, gridHeight);
       const imageData = offCtx.getImageData(0, 0, gridWidth, gridHeight).data;
 
-      const { cells, summaries: nextSummaries } = quantizeAndMatchDmc(
+      const { cells, summaries: initialSummaries } = quantizeAndMatchDmc(
         imageData,
         gridWidth * gridHeight,
         maxColors
       );
       setPatternCells(cells);
-      setSummaries(nextSummaries);
-
-      const symbolMap = new Map(nextSummaries.map((s) => [s.dmc.code, s.symbol]));
-
-      const cellSize = Math.max(12, Math.floor(640 / Math.max(gridWidth, gridHeight)));
-      canvas.width = gridWidth * cellSize;
-      canvas.height = gridHeight * cellSize;
-
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = `bold ${Math.max(8, Math.floor(cellSize * 0.65))}px sans-serif`;
-
-      for (let y = 0; y < gridHeight; y++) {
-        for (let x = 0; x < gridWidth; x++) {
-          const dmc = cells[y * gridWidth + x];
-          ctx.fillStyle = `rgb(${dmc.r}, ${dmc.g}, ${dmc.b})`;
-          ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
-
-          if (showSymbols) {
-            const brightness = 0.299 * dmc.r + 0.587 * dmc.g + 0.114 * dmc.b;
-            ctx.fillStyle = brightness > 140 ? 'rgba(0,0,0,0.78)' : 'rgba(255,255,255,0.88)';
-            ctx.fillText(
-              symbolMap.get(dmc.code) ?? '',
-              x * cellSize + cellSize / 2,
-              y * cellSize + cellSize / 2
-            );
-          }
-        }
-      }
-
-      if (showGrid) {
-        for (let x = 0; x <= gridWidth; x++) {
-          ctx.beginPath();
-          ctx.moveTo(x * cellSize, 0);
-          ctx.lineTo(x * cellSize, canvas.height);
-          ctx.strokeStyle = x % 10 === 0 ? 'rgba(0, 0, 0, 0.7)' : 'rgba(0, 0, 0, 0.2)';
-          ctx.lineWidth = x % 10 === 0 ? 1.5 : 0.7;
-          ctx.stroke();
-        }
-        for (let y = 0; y <= gridHeight; y++) {
-          ctx.beginPath();
-          ctx.moveTo(0, y * cellSize);
-          ctx.lineTo(canvas.width, y * cellSize);
-          ctx.strokeStyle = y % 10 === 0 ? 'rgba(0, 0, 0, 0.7)' : 'rgba(0, 0, 0, 0.2)';
-          ctx.lineWidth = y % 10 === 0 ? 1.5 : 0.7;
-          ctx.stroke();
-        }
+      setUndoStack([]);
+      setHighlightCode(null);
+      if (initialSummaries.length > 0) {
+        setBrushDmc(initialSummaries[0].dmc);
       }
     };
     img.src = imageSrc;
-  }, [imageSrc, gridWidth, maxColors, paletteCount, showGrid, showSymbols]);
+  }, [imageSrc, gridWidth, maxColors, paletteCount]);
+
+  // 現在の patternCells から使用糸リストを自動集計（手動修正にも即連動）
+  const summaries: StitchSummary[] = useMemo(() => {
+    const countMap = new Map<string, { dmc: DmcColor; count: number }>();
+    for (const dmc of patternCells) {
+      const existing = countMap.get(dmc.code);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        countMap.set(dmc.code, { dmc, count: 1 });
+      }
+    }
+    const sorted = Array.from(countMap.values()).sort((a, b) => b.count - a.count);
+    return sorted.map((item, index) => ({
+      dmc: item.dmc,
+      symbol: SYMBOLS[index % SYMBOLS.length],
+      count: item.count,
+    }));
+  }, [patternCells]);
+
+  // キャンバス描画（ハイライトやグリッド切り替え時も即再描画）
+  useEffect(() => {
+    if (!gridSizeInfo || patternCells.length === 0) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const { w, h } = gridSizeInfo;
+    const cellSize = Math.max(12, Math.floor(640 / Math.max(w, h)));
+    canvas.width = w * cellSize;
+    canvas.height = h * cellSize;
+
+    const symbolMap = new Map(summaries.map((s) => [s.dmc.code, s.symbol]));
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `bold ${Math.max(8, Math.floor(cellSize * 0.65))}px sans-serif`;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const dmc = patternCells[y * w + x];
+        const isDimmed = highlightCode !== null && dmc.code !== highlightCode;
+
+        ctx.fillStyle = `rgb(${dmc.r}, ${dmc.g}, ${dmc.b})`;
+        ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+
+        if (isDimmed) {
+          ctx.fillStyle = 'rgba(250, 247, 242, 0.78)';
+          ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+        }
+
+        if (showSymbols) {
+          const brightness = 0.299 * dmc.r + 0.587 * dmc.g + 0.114 * dmc.b;
+          if (isDimmed) {
+            ctx.fillStyle = 'rgba(120, 110, 100, 0.35)';
+          } else {
+            ctx.fillStyle = brightness > 140 ? 'rgba(0,0,0,0.78)' : 'rgba(255,255,255,0.88)';
+          }
+          ctx.fillText(
+            symbolMap.get(dmc.code) ?? '',
+            x * cellSize + cellSize / 2,
+            y * cellSize + cellSize / 2
+          );
+        }
+      }
+    }
+
+    if (showGrid) {
+      for (let x = 0; x <= w; x++) {
+        ctx.beginPath();
+        ctx.moveTo(x * cellSize, 0);
+        ctx.lineTo(x * cellSize, canvas.height);
+        ctx.strokeStyle = x % 10 === 0 ? 'rgba(0, 0, 0, 0.7)' : 'rgba(0, 0, 0, 0.2)';
+        ctx.lineWidth = x % 10 === 0 ? 1.5 : 0.7;
+        ctx.stroke();
+      }
+      for (let y = 0; y <= h; y++) {
+        ctx.beginPath();
+        ctx.moveTo(0, y * cellSize);
+        ctx.lineTo(canvas.width, y * cellSize);
+        ctx.strokeStyle = y % 10 === 0 ? 'rgba(0, 0, 0, 0.7)' : 'rgba(0, 0, 0, 0.2)';
+        ctx.lineWidth = y % 10 === 0 ? 1.5 : 0.7;
+        ctx.stroke();
+      }
+    }
+  }, [gridSizeInfo, patternCells, summaries, showGrid, showSymbols, highlightCode]);
+
+  const getCellIndexFromMouse = (e: MouseEvent<HTMLCanvasElement>): number | null => {
+    if (!gridSizeInfo || !canvasRef.current) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const scaleX = canvasRef.current.width / rect.width;
+    const scaleY = canvasRef.current.height / rect.height;
+    const cellSize = canvasRef.current.width / gridSizeInfo.w;
+
+    const x = Math.floor(((e.clientX - rect.left) * scaleX) / cellSize);
+    const y = Math.floor(((e.clientY - rect.top) * scaleY) / cellSize);
+    if (x < 0 || x >= gridSizeInfo.w || y < 0 || y >= gridSizeInfo.h) return null;
+    return y * gridSizeInfo.w + x;
+  };
+
+  const paintCellAt = (index: number) => {
+    if (!brushDmc) return;
+    setPatternCells((prev) => {
+      if (prev[index]?.code === brushDmc.code) return prev;
+      const next = [...prev];
+      next[index] = brushDmc;
+      return next;
+    });
+  };
+
+  const handleCanvasMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
+    const idx = getCellIndexFromMouse(e);
+    if (idx === null) return;
+
+    if (isEditMode) {
+      setUndoStack((prev) => [...prev.slice(-29), patternCells]);
+      isPaintingRef.current = true;
+      paintCellAt(idx);
+    } else {
+      // 通常モードでマスをクリックすると、その色をハイライト切り替え
+      const clickedCode = patternCells[idx]?.code;
+      if (clickedCode) {
+        setHighlightCode((prev) => (prev === clickedCode ? null : clickedCode));
+      }
+    }
+  };
+
+  const handleCanvasMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
+    if (!isEditMode || !isPaintingRef.current) return;
+    const idx = getCellIndexFromMouse(e);
+    if (idx !== null) paintCellAt(idx);
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const previous = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    setPatternCells(previous);
+  };
+
+  const allDmcOptions = useMemo(() => getActiveDmcPalette(), [paletteCount]);
 
   const widthCm = gridSizeInfo ? ((gridSizeInfo.w / fabricCount) * 2.54).toFixed(1) : '0';
   const heightCm = gridSizeInfo ? ((gridSizeInfo.h / fabricCount) * 2.54).toFixed(1) : '0';
@@ -306,7 +424,6 @@ export default function App() {
 
   return (
     <div style={{ maxWidth: 1180, margin: '0 auto', padding: '20px 24px 48px' }}>
-      {/* ヘッダー */}
       <header
         className="no-print"
         style={{
@@ -377,7 +494,6 @@ export default function App() {
         )}
       </header>
 
-      {/* コントロールパネル */}
       <section className="no-print" style={{ ...cardStyle, marginBottom: 20 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 18, alignItems: 'center' }}>
           <div
@@ -482,16 +598,8 @@ export default function App() {
         </div>
       </section>
 
-      {/* サマリー情報 */}
       {gridSizeInfo && (
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            gap: 12,
-            marginBottom: 20,
-          }}
-        >
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 20 }}>
           <div style={{ ...cardStyle, padding: '10px 16px', flex: '1 1 220px' }}>
             <div style={{ fontSize: 11, color: '#7a7167' }}>ステッチ数・色数</div>
             <div style={{ fontSize: 15, fontWeight: 'bold', marginTop: 2 }}>
@@ -510,15 +618,133 @@ export default function App() {
         </div>
       )}
 
-      {/* メインエリア */}
       {imageSrc ? (
         <div className="print-area" style={{ display: 'flex', flexWrap: 'wrap', gap: 24, alignItems: 'flex-start' }}>
-          <div style={{ ...cardStyle, padding: 14, overflow: 'auto', maxWidth: '100%' }}>
-            <canvas ref={canvasRef} style={{ display: 'block' }} />
+          <div style={{ flex: '1 1 560px', minWidth: 300 }}>
+            {/* 手動修正・ハイライト用ツールバー */}
+            <div
+              className="no-print"
+              style={{
+                ...cardStyle,
+                padding: '10px 14px',
+                marginBottom: 12,
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 10,
+                alignItems: 'center',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setIsEditMode((prev) => !prev)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: 6,
+                  border: '1px solid #c45b6d',
+                  backgroundColor: isEditMode ? '#c45b6d' : '#ffffff',
+                  color: isEditMode ? '#ffffff' : '#c45b6d',
+                  fontWeight: 'bold',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                {isEditMode ? 'ペン修正 ON（ドラッグで塗る）' : 'ペン修正 OFF（クリックで強調）'}
+              </button>
+
+              {isEditMode && (
+                <>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                    塗る色:
+                    <select
+                      value={brushDmc?.code ?? ''}
+                      onChange={(e) => {
+                        const found = allDmcOptions.find((c) => c.code === e.target.value);
+                        if (found) setBrushDmc(found);
+                      }}
+                      style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #d5cdc2', maxWidth: 210 }}
+                    >
+                      {allDmcOptions.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code} - {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {brushDmc && (
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        width: 20,
+                        height: 20,
+                        borderRadius: 4,
+                        backgroundColor: `rgb(${brushDmc.r}, ${brushDmc.g}, ${brushDmc.b})`,
+                        border: '1px solid #888',
+                      }}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleUndo}
+                    disabled={undoStack.length === 0}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 6,
+                      border: '1px solid #d5cdc2',
+                      backgroundColor: undoStack.length === 0 ? '#f3efe9' : '#ffffff',
+                      color: undoStack.length === 0 ? '#aaa' : '#4a433d',
+                      fontSize: 12,
+                      cursor: undoStack.length === 0 ? 'default' : 'pointer',
+                    }}
+                  >
+                    1つ戻す ({undoStack.length})
+                  </button>
+                </>
+              )}
+
+              {highlightCode && (
+                <button
+                  type="button"
+                  onClick={() => setHighlightCode(null)}
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    border: '1px solid #2c4a6e',
+                    backgroundColor: '#eef2f6',
+                    color: '#2c4a6e',
+                    fontSize: 12,
+                    fontWeight: 'bold',
+                    cursor: 'pointer',
+                  }}
+                >
+                  DMC {highlightCode} 強調中（解除）
+                </button>
+              )}
+            </div>
+
+            <div style={{ ...cardStyle, padding: 14, overflow: 'auto', maxWidth: '100%' }}>
+              <canvas
+                ref={canvasRef}
+                onMouseDown={handleCanvasMouseDown}
+                onMouseMove={handleCanvasMouseMove}
+                onMouseUp={() => {
+                  isPaintingRef.current = false;
+                }}
+                onMouseLeave={() => {
+                  isPaintingRef.current = false;
+                }}
+                style={{
+                  display: 'block',
+                  cursor: isEditMode ? 'crosshair' : 'pointer',
+                }}
+              />
+            </div>
           </div>
 
           <div style={{ ...cardStyle, minWidth: 310, flex: '1 1 310px' }}>
-            <h2 style={{ fontSize: 16, margin: '0 0 12px', color: '#2c4a6e' }}>使用するDMC刺繍糸リスト</h2>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <h2 style={{ fontSize: 16, margin: 0, color: '#2c4a6e' }}>使用するDMC刺繍糸リスト</h2>
+              <span style={{ fontSize: 11, color: '#7a7167' }}>行クリックで強調 / 塗る色選択</span>
+            </div>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead>
                 <tr style={{ borderBottom: '2px solid #e6dfd5', textAlign: 'left', color: '#6b6259' }}>
@@ -532,9 +758,33 @@ export default function App() {
               <tbody>
                 {summaries.map((item) => {
                   const skeins = calcSkeins(item.count, fabricCount, strands);
+                  const isHighlighted = highlightCode === item.dmc.code;
+                  const isBrushSelected = isEditMode && brushDmc?.code === item.dmc.code;
                   return (
-                    <tr key={item.dmc.code} style={{ borderBottom: '1px solid #f0ebe3' }}>
-                      <td style={{ padding: '7px 4px', fontWeight: 'bold', color: '#2c4a6e' }}>{item.symbol}</td>
+                    <tr
+                      key={item.dmc.code}
+                      onClick={() => {
+                        if (isEditMode) {
+                          setBrushDmc(item.dmc);
+                        } else {
+                          setHighlightCode((prev) =>
+                            prev === item.dmc.code ? null : item.dmc.code
+                          );
+                        }
+                      }}
+                      style={{
+                        borderBottom: '1px solid #f0ebe3',
+                        cursor: 'pointer',
+                        backgroundColor: isBrushSelected
+                          ? '#fdf2f4'
+                          : isHighlighted
+                            ? '#eef2f6'
+                            : 'transparent',
+                      }}
+                    >
+                      <td style={{ padding: '7px 4px', fontWeight: 'bold', color: '#2c4a6e' }}>
+                        {item.symbol}
+                      </td>
                       <td style={{ padding: '7px 4px' }}>
                         <span
                           style={{
@@ -564,14 +814,7 @@ export default function App() {
           </div>
         </div>
       ) : (
-        <div
-          style={{
-            ...cardStyle,
-            textAlign: 'center',
-            padding: '56px 24px',
-            color: '#7a7167',
-          }}
-        >
+        <div style={{ ...cardStyle, textAlign: 'center', padding: '56px 24px', color: '#7a7167' }}>
           <p style={{ fontSize: 16, margin: '0 0 8px', color: '#4a433d', fontWeight: 'bold' }}>
             イラスト画像を読み込んでスタート
           </p>

@@ -169,3 +169,6 @@ export function quantizeAndMatchDmc(
 
   return { cells, summaries };
 }
+export function getActiveDmcPalette(): DmcColor[] {
+  return activePalette;
+}
