@@ -1,5 +1,7 @@
 import { DMC_COLORS, type DmcColor } from '../data/dmcColors';
 
+export type BackgroundMode = 'stitch' | 'transparent' | 'transparentAndWhite';
+
 export interface StitchSummary {
   dmc: DmcColor;
   symbol: string;
@@ -7,7 +9,7 @@ export interface StitchSummary {
 }
 
 export interface StitchPatternResult {
-  cells: DmcColor[];
+  cells: (DmcColor | null)[];
   summaries: StitchSummary[];
 }
 
@@ -45,7 +47,6 @@ function rebuildLabCache(palette: DmcColor[]) {
 
 rebuildLabCache(DMC_COLORS);
 
-// DMC全489色データをオンラインから読み込む
 export async function loadFullDmcPalette(): Promise<number> {
   try {
     const res = await fetch(FULL_DMC_URL);
@@ -64,9 +65,13 @@ export async function loadFullDmcPalette(): Promise<number> {
       rebuildLabCache(fullColors);
     }
   } catch {
-    // オフライン時は内蔵の標準63色をそのまま使用
+    // オフライン時は内蔵63色を使用
   }
   return activePalette.length;
+}
+
+export function getActiveDmcPalette(): DmcColor[] {
+  return activePalette;
 }
 
 function findNearestDmc(r: number, g: number, b: number): DmcColor {
@@ -88,33 +93,48 @@ function findNearestDmc(r: number, g: number, b: number): DmcColor {
 export function quantizeAndMatchDmc(
   imageData: Uint8ClampedArray,
   pixelCount: number,
-  maxColors: number
+  maxColors: number,
+  bgMode: BackgroundMode
 ): StitchPatternResult {
-  const pixels: [number, number, number][] = [];
+  const activeIndices: number[] = [];
+  const activePixels: [number, number, number][] = [];
+  const cells: (DmcColor | null)[] = new Array(pixelCount).fill(null);
+
   for (let i = 0; i < pixelCount; i++) {
     const idx = i * 4;
+    const r = imageData[idx];
+    const g = imageData[idx + 1];
+    const b = imageData[idx + 2];
     const a = imageData[idx + 3];
-    if (a < 128) {
-      pixels.push([255, 255, 255]);
-    } else {
-      pixels.push([imageData[idx], imageData[idx + 1], imageData[idx + 2]]);
-    }
+
+    const isTransparent = a < 128;
+    const isNearWhite = r >= 245 && g >= 245 && b >= 245;
+
+    if (bgMode === 'transparent' && isTransparent) continue;
+    if (bgMode === 'transparentAndWhite' && (isTransparent || isNearWhite)) continue;
+
+    activeIndices.push(i);
+    activePixels.push(isTransparent ? [255, 255, 255] : [r, g, b]);
   }
 
-  const k = Math.min(maxColors, pixels.length);
-  const step = Math.max(1, Math.floor(pixels.length / k));
+  if (activePixels.length === 0) {
+    return { cells, summaries: [] };
+  }
+
+  const k = Math.min(maxColors, activePixels.length);
+  const step = Math.max(1, Math.floor(activePixels.length / k));
   const centroids: [number, number, number][] = [];
   for (let i = 0; i < k; i++) {
-    centroids.push([...pixels[(i * step) % pixels.length]]);
+    centroids.push([...activePixels[(i * step) % activePixels.length]]);
   }
 
-  const assignments = new Int32Array(pixels.length);
+  const assignments = new Int32Array(activePixels.length);
 
   for (let iter = 0; iter < 8; iter++) {
     const sums = Array.from({ length: k }, () => [0, 0, 0, 0]);
 
-    for (let i = 0; i < pixels.length; i++) {
-      const [pr, pg, pb] = pixels[i];
+    for (let i = 0; i < activePixels.length; i++) {
+      const [pr, pg, pb] = activePixels[i];
       let bestC = 0;
       let bestDist = Infinity;
 
@@ -146,12 +166,11 @@ export function quantizeAndMatchDmc(
   }
 
   const centroidDmc = centroids.map(([r, g, b]) => findNearestDmc(r, g, b));
-  const cells: DmcColor[] = new Array(pixels.length);
   const countMap = new Map<string, { dmc: DmcColor; count: number }>();
 
-  for (let i = 0; i < pixels.length; i++) {
+  for (let i = 0; i < activePixels.length; i++) {
     const dmc = centroidDmc[assignments[i]];
-    cells[i] = dmc;
+    cells[activeIndices[i]] = dmc;
     const existing = countMap.get(dmc.code);
     if (existing) {
       existing.count += 1;
@@ -168,7 +187,4 @@ export function quantizeAndMatchDmc(
   }));
 
   return { cells, summaries };
-}
-export function getActiveDmcPalette(): DmcColor[] {
-  return activePalette;
 }
