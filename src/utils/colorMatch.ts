@@ -1,6 +1,7 @@
-import { DMC_COLORS, type DmcColor } from '../data/dmcColors';
+import { DMC_COLORS } from '../data/dmcColors';
+import type { DmcColor } from '../data/dmcColors';
 
-export type BackgroundMode = 'stitch' | 'transparent' | 'transparentAndWhite';
+export type BackgroundMode = 'transparent' | 'transparentAndWhite' | 'stitch';
 
 export interface StitchSummary {
   dmc: DmcColor;
@@ -8,17 +9,37 @@ export interface StitchSummary {
   count: number;
 }
 
-export interface StitchPatternResult {
-  cells: (DmcColor | null)[];
-  summaries: StitchSummary[];
+const SYMBOLS = [
+  '●', '▲', '■', '◆', '★', '✕', '＋', '○', '△', '□',
+  '◇', '☆', '◎', '▽', '▼', '♠', '♣', '♥', '♦', '♪',
+  'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K',
+  'L', 'M', 'N', 'P', 'R', 'S', 'T', 'W', 'X', 'Y',
+  'Z', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+];
+
+export async function loadFullDmcPalette(): Promise<number> {
+  try {
+    const res = await fetch(
+      'https://cdn.jsdelivr.net/gh/makebead/craft-color-codes@main/data/json/dmc-floss.json'
+    );
+    if (!res.ok) return DMC_COLORS.length;
+    const json = (await res.json()) as {
+      colors?: Array<{ code: string; name: string; rgb: [number, number, number] }>;
+    };
+    if (!json.colors || json.colors.length === 0) return DMC_COLORS.length;
+    const loaded: DmcColor[] = json.colors.map((c) => ({
+      code: String(c.code),
+      name: c.name,
+      r: c.rgb[0],
+      g: c.rgb[1],
+      b: c.rgb[2],
+    }));
+    DMC_COLORS.splice(0, DMC_COLORS.length, ...loaded);
+    return DMC_COLORS.length;
+  } catch {
+    return DMC_COLORS.length;
+  }
 }
-
-const SYMBOLS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz★▲●■◆▼';
-const FULL_DMC_URL =
-  'https://cdn.jsdelivr.net/gh/makebead/craft-color-codes@main/data/json/dmc-floss.json';
-
-let activePalette: DmcColor[] = DMC_COLORS;
-let activeLabs: { dmc: DmcColor; lab: [number, number, number] }[] = [];
 
 function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   let sr = r / 255;
@@ -34,155 +55,145 @@ function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const z = (sr * 0.0193 + sg * 0.1192 + sb * 0.9505) / 1.08883;
 
   const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
-  return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
+  const fx = f(x);
+  const fy = f(y);
+  const fz = f(z);
+
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
 }
 
-function rebuildLabCache(palette: DmcColor[]) {
-  activePalette = palette;
-  activeLabs = palette.map((c) => ({
-    dmc: c,
-    lab: rgbToLab(c.r, c.g, c.b),
-  }));
+function labDistSq(a: [number, number, number], b: [number, number, number]): number {
+  const dl = a[0] - b[0];
+  const da = a[1] - b[1];
+  const db = a[2] - b[2];
+  return dl * dl + da * da + db * db;
 }
 
-rebuildLabCache(DMC_COLORS);
-
-export async function loadFullDmcPalette(): Promise<number> {
-  try {
-    const res = await fetch(FULL_DMC_URL);
-    if (!res.ok) return activePalette.length;
-    const data = (await res.json()) as {
-      colors?: { code: string; name: string; rgb: [number, number, number] }[];
-    };
-    if (Array.isArray(data.colors) && data.colors.length > 0) {
-      const fullColors: DmcColor[] = data.colors.map((c) => ({
-        code: c.code,
-        name: c.name,
-        r: c.rgb[0],
-        g: c.rgb[1],
-        b: c.rgb[2],
-      }));
-      rebuildLabCache(fullColors);
-    }
-  } catch {
-    // オフライン時は内蔵63色を使用
-  }
-  return activePalette.length;
-}
-
-export function getActiveDmcPalette(): DmcColor[] {
-  return activePalette;
-}
-
-function findNearestDmc(r: number, g: number, b: number): DmcColor {
-  const [l1, a1, b1] = rgbToLab(r, g, b);
-  let best = activeLabs[0].dmc;
-  let minDist = Infinity;
-
-  for (const item of activeLabs) {
-    const [l2, a2, b2] = item.lab;
-    const dist = (l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2;
-    if (dist < minDist) {
-      minDist = dist;
-      best = item.dmc;
+function findClosestInPalette(
+  r: number,
+  g: number,
+  b: number,
+  palette: DmcColor[],
+  paletteLabs: [number, number, number][]
+): DmcColor {
+  const target = rgbToLab(r, g, b);
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < palette.length; i++) {
+    const d = labDistSq(target, paletteLabs[i]);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
     }
   }
-  return best;
+  return palette[bestIdx];
 }
 
 export function quantizeAndMatchDmc(
-  imageData: Uint8ClampedArray,
-  pixelCount: number,
+  pixels: Uint8ClampedArray,
   maxColors: number,
+  palette: DmcColor[],
   bgMode: BackgroundMode
-): StitchPatternResult {
+): { cells: (DmcColor | null)[]; summaries: StitchSummary[] } {
+  const totalPixels = Math.floor(pixels.length / 4);
+  const isExcluded: boolean[] = new Array(totalPixels).fill(false);
   const activeIndices: number[] = [];
-  const activePixels: [number, number, number][] = [];
-  const cells: (DmcColor | null)[] = new Array(pixelCount).fill(null);
 
-  for (let i = 0; i < pixelCount; i++) {
-    const idx = i * 4;
-    const r = imageData[idx];
-    const g = imageData[idx + 1];
-    const b = imageData[idx + 2];
-    const a = imageData[idx + 3];
+  for (let i = 0; i < totalPixels; i++) {
+    const r = pixels[i * 4];
+    const g = pixels[i * 4 + 1];
+    const b = pixels[i * 4 + 2];
+    const a = pixels[i * 4 + 3];
 
-    const isTransparent = a < 128;
-    const isNearWhite = r >= 245 && g >= 245 && b >= 245;
-
-    if (bgMode === 'transparent' && isTransparent) continue;
-    if (bgMode === 'transparentAndWhite' && (isTransparent || isNearWhite)) continue;
-
-    activeIndices.push(i);
-    activePixels.push(isTransparent ? [255, 255, 255] : [r, g, b]);
+    if (bgMode === 'transparent' && a < 128) {
+      isExcluded[i] = true;
+    } else if (
+      bgMode === 'transparentAndWhite' &&
+      (a < 128 || (r >= 242 && g >= 242 && b >= 242))
+    ) {
+      isExcluded[i] = true;
+    } else {
+      activeIndices.push(i);
+    }
   }
 
-  if (activePixels.length === 0) {
-    return { cells, summaries: [] };
+  if (activeIndices.length === 0 || palette.length === 0) {
+    return {
+      cells: new Array(totalPixels).fill(null),
+      summaries: [],
+    };
   }
 
-  const k = Math.min(maxColors, activePixels.length);
-  const step = Math.max(1, Math.floor(activePixels.length / k));
+  const k = Math.min(maxColors, activeIndices.length);
   const centroids: [number, number, number][] = [];
+  const step = Math.max(1, Math.floor(activeIndices.length / k));
   for (let i = 0; i < k; i++) {
-    centroids.push([...activePixels[(i * step) % activePixels.length]]);
+    const idx = activeIndices[Math.min(i * step, activeIndices.length - 1)];
+    centroids.push([pixels[idx * 4], pixels[idx * 4 + 1], pixels[idx * 4 + 2]]);
   }
 
-  const assignments = new Int32Array(activePixels.length);
-
+  const assignments = new Int32Array(activeIndices.length);
   for (let iter = 0; iter < 8; iter++) {
     const sums = Array.from({ length: k }, () => [0, 0, 0, 0]);
+    for (let j = 0; j < activeIndices.length; j++) {
+      const idx = activeIndices[j];
+      const r = pixels[idx * 4];
+      const g = pixels[idx * 4 + 1];
+      const b = pixels[idx * 4 + 2];
 
-    for (let i = 0; i < activePixels.length; i++) {
-      const [pr, pg, pb] = activePixels[i];
-      let bestC = 0;
+      let best = 0;
       let bestDist = Infinity;
-
       for (let c = 0; c < k; c++) {
-        const [cr, cg, cb] = centroids[c];
-        const d = (pr - cr) ** 2 + (pg - cg) ** 2 + (pb - cb) ** 2;
+        const dr = r - centroids[c][0];
+        const dg = g - centroids[c][1];
+        const db = b - centroids[c][2];
+        const d = dr * dr + dg * dg + db * db;
         if (d < bestDist) {
           bestDist = d;
-          bestC = c;
+          best = c;
         }
       }
-      assignments[i] = bestC;
-      sums[bestC][0] += pr;
-      sums[bestC][1] += pg;
-      sums[bestC][2] += pb;
-      sums[bestC][3] += 1;
+      assignments[j] = best;
+      sums[best][0] += r;
+      sums[best][1] += g;
+      sums[best][2] += b;
+      sums[best][3] += 1;
     }
 
     for (let c = 0; c < k; c++) {
-      const count = sums[c][3];
-      if (count > 0) {
-        centroids[c] = [
-          Math.round(sums[c][0] / count),
-          Math.round(sums[c][1] / count),
-          Math.round(sums[c][2] / count),
-        ];
+      if (sums[c][3] > 0) {
+        centroids[c][0] = sums[c][0] / sums[c][3];
+        centroids[c][1] = sums[c][1] / sums[c][3];
+        centroids[c][2] = sums[c][2] / sums[c][3];
       }
     }
   }
 
-  const centroidDmc = centroids.map(([r, g, b]) => findNearestDmc(r, g, b));
-  const countMap = new Map<string, { dmc: DmcColor; count: number }>();
+  const paletteLabs = palette.map((p) => rgbToLab(p.r, p.g, p.b));
+  const centroidThreads = centroids.map((c) =>
+    findClosestInPalette(c[0], c[1], c[2], palette, paletteLabs)
+  );
 
-  for (let i = 0; i < activePixels.length; i++) {
-    const dmc = centroidDmc[assignments[i]];
-    cells[activeIndices[i]] = dmc;
-    const existing = countMap.get(dmc.code);
-    if (existing) {
-      existing.count += 1;
+  const cells: (DmcColor | null)[] = new Array(totalPixels).fill(null);
+  for (let j = 0; j < activeIndices.length; j++) {
+    cells[activeIndices[j]] = centroidThreads[assignments[j]];
+  }
+
+  const counts = new Map<string, { dmc: DmcColor; count: number }>();
+  for (const cell of cells) {
+    if (!cell) continue;
+    const prev = counts.get(cell.code);
+    if (prev) {
+      prev.count += 1;
     } else {
-      countMap.set(dmc.code, { dmc, count: 1 });
+      counts.set(cell.code, { dmc: cell, count: 1 });
     }
   }
 
-  const sorted = Array.from(countMap.values()).sort((a, b) => b.count - a.count);
-  const summaries: StitchSummary[] = sorted.map((item, index) => ({
+  const sorted = Array.from(counts.values()).sort((a, b) => b.count - a.count);
+  const summaries: StitchSummary[] = sorted.map((item, idx) => ({
     dmc: item.dmc,
-    symbol: SYMBOLS[index % SYMBOLS.length],
+    symbol: SYMBOLS[idx % SYMBOLS.length],
     count: item.count,
   }));
 
