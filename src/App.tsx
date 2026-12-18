@@ -11,6 +11,14 @@ import { loadFullDmcPalette, quantizeAndMatchDmc } from './utils/colorMatch';
 import type { BackgroundMode, StitchSummary } from './utils/colorMatch';
 
 type ResizeMode = 'smooth' | 'crisp';
+type ToolMode = 'section' | 'highlight' | 'edit';
+
+interface SectionCoord {
+  sx: number;
+  sy: number;
+}
+
+const SECTION_SIZE = 10;
 
 const SYMBOLS = [
   '●', '▲', '■', '◆', '★', '✕', '＋', '○', '△', '□',
@@ -106,7 +114,10 @@ export default function App() {
   const [summaries, setSummaries] = useState<StitchSummary[]>([]);
   const [highlightedCode, setHighlightedCode] = useState<string | null>(null);
 
-  const [editMode, setEditMode] = useState<boolean>(false);
+  const [toolMode, setToolMode] = useState<ToolMode>('section');
+  const [pendingSection, setPendingSection] = useState<SectionCoord | null>(null);
+  const [activeSection, setActiveSection] = useState<SectionCoord | null>(null);
+
   const [editColor, setEditColor] = useState<DmcColor | null>(DMC_COLORS[0]);
   const [history, setHistory] = useState<(DmcColor | null)[][]>([]);
   const isDrawingRef = useRef<boolean>(false);
@@ -169,6 +180,8 @@ export default function App() {
       setSummaries(result.summaries);
       setHistory([]);
       setHighlightedCode(null);
+      setPendingSection(null);
+      setActiveSection(null);
     };
     img.src = imageSrc;
   }, [imageSrc, gridWidth, maxColors, activePalette, bgMode, resizeMode, sharpenLevel]);
@@ -181,24 +194,45 @@ export default function App() {
     return map;
   }, [summaries]);
 
+  const viewBounds = useMemo(() => {
+    if (!activeSection) {
+      return { startX: 0, startY: 0, endX: gridWidth, endY: gridHeight, pad: 0 };
+    }
+    const startX = activeSection.sx * SECTION_SIZE;
+    const startY = activeSection.sy * SECTION_SIZE;
+    const endX = Math.min(gridWidth, startX + SECTION_SIZE);
+    const endY = Math.min(gridHeight, startY + SECTION_SIZE);
+    return { startX, startY, endX, endY, pad: 34 };
+  }, [activeSection, gridWidth, gridHeight]);
+
   useEffect(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas || cells.length === 0) return;
 
-    const cellSize = Math.max(10, Math.min(20, Math.floor(720 / Math.max(gridWidth, gridHeight))));
-    canvas.width = gridWidth * cellSize;
-    canvas.height = gridHeight * cellSize;
+    const { startX, startY, endX, endY, pad } = viewBounds;
+    const viewW = Math.max(1, endX - startX);
+    const viewH = Math.max(1, endY - startY);
+
+    const cellSize = activeSection
+      ? Math.max(30, Math.min(48, Math.floor(480 / Math.max(viewW, viewH))))
+      : Math.max(10, Math.min(20, Math.floor(720 / Math.max(viewW, viewH))));
+
+    canvas.width = viewW * cellSize + pad;
+    canvas.height = viewH * cellSize + pad;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    for (let y = 0; y < gridHeight; y++) {
-      for (let x = 0; x < gridWidth; x++) {
+    for (let vy = 0; vy < viewH; vy++) {
+      for (let vx = 0; vx < viewW; vx++) {
+        const x = startX + vx;
+        const y = startY + vy;
         const idx = y * gridWidth + x;
         const cell = cells[idx];
-        const px = x * cellSize;
-        const py = y * cellSize;
+        const px = pad + vx * cellSize;
+        const py = pad + vy * cellSize;
 
         if (!cell) {
           const checker = (x + y) % 2 === 0 ? '#f3efe6' : '#e5dfd3';
@@ -208,14 +242,14 @@ export default function App() {
         }
 
         const isDimmed = highlightedCode !== null && cell.code !== highlightedCode;
-        ctx.globalAlpha = isDimmed ? 0.22 : 1;
+        ctx.globalAlpha = isDimmed ? 0.2 : 1;
         ctx.fillStyle = toRgb(cell);
         ctx.fillRect(px, py, cellSize, cellSize);
 
         if (showSymbols) {
           const sym = symbolMap.get(cell.code) ?? '';
           ctx.fillStyle = getContrastTextColor(cell.r, cell.g, cell.b);
-          ctx.font = `bold ${Math.max(8, Math.floor(cellSize * 0.62))}px sans-serif`;
+          ctx.font = `bold ${Math.max(8, Math.floor(cellSize * 0.56))}px sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(sym, px + cellSize / 2, py + cellSize / 2 + 0.5);
@@ -224,24 +258,69 @@ export default function App() {
       }
     }
 
-    for (let x = 0; x <= gridWidth; x++) {
+    for (let vx = 0; vx <= viewW; vx++) {
+      const gx = startX + vx;
       ctx.beginPath();
-      ctx.moveTo(x * cellSize, 0);
-      ctx.lineTo(x * cellSize, gridHeight * cellSize);
-      ctx.strokeStyle = x % 10 === 0 ? 'rgba(44, 74, 110, 0.7)' : 'rgba(0, 0, 0, 0.16)';
-      ctx.lineWidth = x % 10 === 0 ? 1.8 : 0.7;
+      ctx.moveTo(pad + vx * cellSize, pad);
+      ctx.lineTo(pad + vx * cellSize, pad + viewH * cellSize);
+      ctx.strokeStyle = gx % 10 === 0 ? 'rgba(44, 74, 110, 0.8)' : 'rgba(0, 0, 0, 0.18)';
+      ctx.lineWidth = gx % 10 === 0 ? 2 : 0.8;
       ctx.stroke();
     }
 
-    for (let y = 0; y <= gridHeight; y++) {
+    for (let vy = 0; vy <= viewH; vy++) {
+      const gy = startY + vy;
       ctx.beginPath();
-      ctx.moveTo(0, y * cellSize);
-      ctx.lineTo(gridWidth * cellSize, y * cellSize);
-      ctx.strokeStyle = y % 10 === 0 ? 'rgba(44, 74, 110, 0.7)' : 'rgba(0, 0, 0, 0.16)';
-      ctx.lineWidth = y % 10 === 0 ? 1.8 : 0.7;
+      ctx.moveTo(pad, pad + vy * cellSize);
+      ctx.lineTo(pad + viewW * cellSize, pad + vy * cellSize);
+      ctx.strokeStyle = gy % 10 === 0 ? 'rgba(44, 74, 110, 0.8)' : 'rgba(0, 0, 0, 0.18)';
+      ctx.lineWidth = gy % 10 === 0 ? 2 : 0.8;
       ctx.stroke();
     }
-  }, [cells, gridWidth, gridHeight, showSymbols, highlightedCode, symbolMap]);
+
+    if (activeSection) {
+      ctx.fillStyle = '#2c4a6e';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let vx = 0; vx < viewW; vx++) {
+        ctx.fillText(String(startX + vx + 1), pad + vx * cellSize + cellSize / 2, pad / 2);
+      }
+      for (let vy = 0; vy < viewH; vy++) {
+        ctx.fillText(String(startY + vy + 1), pad / 2, pad + vy * cellSize + cellSize / 2);
+      }
+    }
+
+    if (!activeSection && pendingSection) {
+      const rx = pendingSection.sx * SECTION_SIZE;
+      const ry = pendingSection.sy * SECTION_SIZE;
+      const rw = Math.min(SECTION_SIZE, gridWidth - rx);
+      const rh = Math.min(SECTION_SIZE, gridHeight - ry);
+      if (rw > 0 && rh > 0) {
+        const px = pad + rx * cellSize;
+        const py = pad + ry * cellSize;
+        const pw = rw * cellSize;
+        const ph = rh * cellSize;
+
+        ctx.fillStyle = 'rgba(196, 91, 109, 0.14)';
+        ctx.fillRect(px, py, pw, ph);
+
+        ctx.strokeStyle = '#c45b6d';
+        ctx.lineWidth = 3.5;
+        ctx.strokeRect(px + 1.5, py + 1.5, pw - 3, ph - 3);
+      }
+    }
+  }, [
+    cells,
+    gridWidth,
+    gridHeight,
+    showSymbols,
+    highlightedCode,
+    symbolMap,
+    viewBounds,
+    activeSection,
+    pendingSection,
+  ]);
 
   const handleFile = (file: File) => {
     const reader = new FileReader();
@@ -253,7 +332,9 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
-  const getCellIndexFromEvent = (e: React.PointerEvent<HTMLCanvasElement>): number | null => {
+  const getCellCoordsFromEvent = (
+    e: React.PointerEvent<HTMLCanvasElement>
+  ): { x: number; y: number; idx: number } | null => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
@@ -261,18 +342,25 @@ export default function App() {
     const scaleY = canvas.height / rect.height;
     const px = (e.clientX - rect.left) * scaleX;
     const py = (e.clientY - rect.top) * scaleY;
-    const cellSize = canvas.width / gridWidth;
-    const x = Math.floor(px / cellSize);
-    const y = Math.floor(py / cellSize);
-    if (x < 0 || x >= gridWidth || y < 0 || y >= gridHeight) return null;
-    return y * gridWidth + x;
+    const { startX, startY, endX, endY, pad } = viewBounds;
+    const viewW = Math.max(1, endX - startX);
+    const cellSize = (canvas.width - pad) / viewW;
+    const vx = Math.floor((px - pad) / cellSize);
+    const vy = Math.floor((py - pad) / cellSize);
+    const x = startX + vx;
+    const y = startY + vy;
+    if (x < startX || x >= endX || y < startY || y >= endY) return null;
+    return { x, y, idx: y * gridWidth + x };
   };
 
   const paintCellAt = (idx: number) => {
     setCells((prev) => {
       if (idx < 0 || idx >= prev.length) return prev;
       const current = prev[idx];
-      if ((current === null && editColor === null) || (current && editColor && current.code === editColor.code)) {
+      if (
+        (current === null && editColor === null) ||
+        (current && editColor && current.code === editColor.code)
+      ) {
         return prev;
       }
       if (!pushedStrokeHistoryRef.current) {
@@ -287,30 +375,42 @@ export default function App() {
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const idx = getCellIndexFromEvent(e);
-    if (idx === null) return;
+    const pos = getCellCoordsFromEvent(e);
+    if (!pos) return;
 
-    if (!editMode) {
-      const clicked = cells[idx];
-      if (!clicked) {
-        setHighlightedCode(null);
+    if (toolMode === 'edit') {
+      isDrawingRef.current = true;
+      pushedStrokeHistoryRef.current = false;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      paintCellAt(pos.idx);
+      return;
+    }
+
+    if (toolMode === 'section' && !activeSection) {
+      const sx = Math.floor(pos.x / SECTION_SIZE);
+      const sy = Math.floor(pos.y / SECTION_SIZE);
+      if (pendingSection && pendingSection.sx === sx && pendingSection.sy === sy) {
+        setActiveSection({ sx, sy });
+        setPendingSection(null);
       } else {
-        setHighlightedCode((prev) => (prev === clicked.code ? null : clicked.code));
+        setPendingSection({ sx, sy });
       }
       return;
     }
 
-    isDrawingRef.current = true;
-    pushedStrokeHistoryRef.current = false;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    paintCellAt(idx);
+    const clicked = cells[pos.idx];
+    if (!clicked) {
+      setHighlightedCode(null);
+    } else {
+      setHighlightedCode((prev) => (prev === clicked.code ? null : clicked.code));
+    }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!editMode || !isDrawingRef.current) return;
-    const idx = getCellIndexFromEvent(e);
-    if (idx !== null) {
-      paintCellAt(idx);
+    if (toolMode !== 'edit' || !isDrawingRef.current) return;
+    const pos = getCellCoordsFromEvent(e);
+    if (pos) {
+      paintCellAt(pos.idx);
     }
   };
 
@@ -459,8 +559,224 @@ export default function App() {
     link.click();
   };
 
+  const handleDownloadHtml = () => {
+    if (cells.length === 0) return;
+
+    const codeToIdx = new Map<string, number>();
+    const paletteData = summaries.map((s, idx) => {
+      codeToIdx.set(s.dmc.code, idx);
+      return {
+        code: s.dmc.code,
+        label: formatThreadCode(s.dmc.code, brand),
+        r: s.dmc.r,
+        g: s.dmc.g,
+        b: s.dmc.b,
+        symbol: s.symbol,
+        count: s.count,
+        skeins: calcSkeins(s.count),
+      };
+    });
+
+    const cellIndices = cells.map((c) => (c ? codeToIdx.get(c.code) ?? -1 : -1));
+    const payload = JSON.stringify({
+      w: gridWidth,
+      h: gridHeight,
+      brand,
+      fabricCount,
+      strands,
+      finishedW,
+      finishedH,
+      cutW,
+      cutH,
+      totalStitches,
+      palette: paletteData,
+      cells: cellIndices,
+    }).replace(/</g, '\\u003c');
+
+    const html = `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>クロスステッチ図案（${brand} ${gridWidth}×${gridHeight}目）</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 16px; background: #faf7f2; color: #2b2b2b; }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 6px; color: #2c4a6e; }
+  .meta { font-size: 13px; color: #6b655c; margin-bottom: 14px; }
+  .card { background: #fff; border: 1px solid #e5ddd0; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  button { padding: 7px 12px; border-radius: 6px; border: 1px solid #2c4a6e; background: #fff; color: #2c4a6e; font-weight: 600; cursor: pointer; }
+  button.primary { background: #2c4a6e; color: #fff; }
+  .hint { font-size: 12px; color: #787167; margin: 8px 0 0; }
+  .canvas-box { overflow-x: auto; text-align: center; }
+  canvas { max-width: 100%; height: auto; border: 1px solid #c7beae; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 6px 4px; border-bottom: 1px solid #f0ebe1; text-align: left; }
+  tr.sel { background: #fdf2f4; font-weight: 700; }
+  .swatch { display: inline-block; width: 18px; height: 18px; border-radius: 4px; border: 1px solid #999; vertical-align: middle; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>クロスステッチ図案ビューアー</h1>
+  <div class="meta" id="meta"></div>
+  <div class="card">
+    <div class="bar">
+      <button id="backBtn" class="primary" style="display:none;">全体表示に戻る</button>
+      <button id="clearHiBtn" style="display:none;">ハイライト解除</button>
+      <span id="status" style="font-size:13px;font-weight:600;color:#c45b6d;"></span>
+    </div>
+    <div class="canvas-box"><canvas id="cv"></canvas></div>
+    <p class="hint" id="hint">区画を1回タップすると赤い枠線が出ます。同じ区画をもう一度タップするとその区画だけ拡大表示します。</p>
+  </div>
+  <div class="card">
+    <table id="tbl">
+      <thead><tr><th>色</th><th>記号</th><th>糸番号</th><th style="text-align:right;">目数</th><th style="text-align:right;">必要束数</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</div>
+<script>
+const D = ${payload};
+const S = 10;
+let pending = null;
+let active = null;
+let hi = null;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const backBtn = document.getElementById('backBtn');
+const clearHiBtn = document.getElementById('clearHiBtn');
+const statusEl = document.getElementById('status');
+const hintEl = document.getElementById('hint');
+document.getElementById('meta').textContent = D.brand + ' / ' + D.w + '×' + D.h + '目（合計' + D.totalStitches + '目）/ 仕上がり 約' + D.finishedW + '×' + D.finishedH + 'cm（余白込 約' + D.cutW + '×' + D.cutH + 'cm）';
+
+function txtColor(r,g,b){ return (0.299*r+0.587*g+0.114*b)/255 > 0.55 ? '#1e293b' : '#ffffff'; }
+function bounds(){
+  if (!active) return {sx:0, sy:0, ex:D.w, ey:D.h, pad:0};
+  const sx = active.sx * S, sy = active.sy * S;
+  return {sx, sy, ex:Math.min(D.w, sx+S), ey:Math.min(D.h, sy+S), pad:34};
+}
+function render(){
+  const b = bounds();
+  const vw = Math.max(1, b.ex - b.sx), vh = Math.max(1, b.ey - b.sy);
+  const cs = active ? Math.max(30, Math.min(48, Math.floor(480/Math.max(vw,vh)))) : Math.max(10, Math.min(20, Math.floor(720/Math.max(vw,vh))));
+  cv.width = vw*cs + b.pad; cv.height = vh*cs + b.pad;
+  ctx.fillStyle = '#fff'; ctx.fillRect(0,0,cv.width,cv.height);
+  for(let vy=0; vy<vh; vy++){
+    for(let vx=0; vx<vw; vx++){
+      const x = b.sx+vx, y = b.sy+vy;
+      const pIdx = D.cells[y*D.w+x];
+      const px = b.pad+vx*cs, py = b.pad+vy*cs;
+      if(pIdx < 0){ ctx.fillStyle = (x+y)%2===0 ? '#f3efe6' : '#e5dfd3'; ctx.fillRect(px,py,cs,cs); continue; }
+      const p = D.palette[pIdx];
+      ctx.globalAlpha = (hi !== null && hi !== pIdx) ? 0.2 : 1;
+      ctx.fillStyle = 'rgb('+p.r+','+p.g+','+p.b+')';
+      ctx.fillRect(px,py,cs,cs);
+      ctx.fillStyle = txtColor(p.r,p.g,p.b);
+      ctx.font = 'bold ' + Math.max(8, Math.floor(cs*0.56)) + 'px sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(p.symbol, px+cs/2, py+cs/2+0.5);
+      ctx.globalAlpha = 1;
+    }
+  }
+  for(let vx=0; vx<=vw; vx++){
+    const gx = b.sx+vx;
+    ctx.beginPath(); ctx.moveTo(b.pad+vx*cs, b.pad); ctx.lineTo(b.pad+vx*cs, b.pad+vh*cs);
+    ctx.strokeStyle = gx%10===0 ? 'rgba(44,74,110,0.8)' : 'rgba(0,0,0,0.18)';
+    ctx.lineWidth = gx%10===0 ? 2 : 0.8; ctx.stroke();
+  }
+  for(let vy=0; vy<=vh; vy++){
+    const gy = b.sy+vy;
+    ctx.beginPath(); ctx.moveTo(b.pad, b.pad+vy*cs); ctx.lineTo(b.pad+vw*cs, b.pad+vy*cs);
+    ctx.strokeStyle = gy%10===0 ? 'rgba(44,74,110,0.8)' : 'rgba(0,0,0,0.18)';
+    ctx.lineWidth = gy%10===0 ? 2 : 0.8; ctx.stroke();
+  }
+  if(active){
+    ctx.fillStyle = '#2c4a6e'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    for(let vx=0; vx<vw; vx++) ctx.fillText(String(b.sx+vx+1), b.pad+vx*cs+cs/2, b.pad/2);
+    for(let vy=0; vy<vh; vy++) ctx.fillText(String(b.sy+vy+1), b.pad/2, b.pad+vy*cs+cs/2);
+    backBtn.style.display = 'inline-block';
+    statusEl.textContent = '表示中: 横 ' + (b.sx+1) + '〜' + b.ex + '目 / 縦 ' + (b.sy+1) + '〜' + b.ey + '目';
+    hintEl.textContent = 'マスまたは下の糸リストをタップすると、その色だけをハイライト表示します。';
+  } else {
+    backBtn.style.display = 'none';
+    if(pending){
+      const rx = pending.sx*S, ry = pending.sy*S;
+      const rw = Math.min(S, D.w-rx), rh = Math.min(S, D.h-ry);
+      ctx.fillStyle = 'rgba(196,91,109,0.14)'; ctx.fillRect(rx*cs, ry*cs, rw*cs, rh*cs);
+      ctx.strokeStyle = '#c45b6d'; ctx.lineWidth = 3.5; ctx.strokeRect(rx*cs+1.5, ry*cs+1.5, rw*cs-3, rh*cs-3);
+      statusEl.textContent = '選択中: 横 ' + (rx+1) + '〜' + (rx+rw) + '目 / 縦 ' + (ry+1) + '〜' + (ry+rh) + '目（もう一度タップで拡大）';
+    } else {
+      statusEl.textContent = '';
+    }
+    hintEl.textContent = '区画を1回タップすると赤い枠線が出ます。同じ区画をもう一度タップするとその区画だけ拡大表示します。';
+  }
+  clearHiBtn.style.display = hi !== null ? 'inline-block' : 'none';
+  renderTable();
+}
+function renderTable(){
+  const tb = document.querySelector('#tbl tbody');
+  tb.innerHTML = '';
+  D.palette.forEach((p, idx) => {
+    const tr = document.createElement('tr');
+    if(hi === idx) tr.className = 'sel';
+    tr.style.cursor = 'pointer';
+    tr.innerHTML = '<td><span class="swatch" style="background:rgb('+p.r+','+p.g+','+p.b+')"></span></td><td><b>'+p.symbol+'</b></td><td>'+p.label+'</td><td style="text-align:right;">'+p.count+'</td><td style="text-align:right;">'+p.skeins+' 束</td>';
+    tr.onclick = () => { hi = (hi === idx) ? null : idx; render(); };
+    tb.appendChild(tr);
+  });
+}
+cv.addEventListener('click', (e) => {
+  const r = cv.getBoundingClientRect();
+  const b = bounds();
+  const vw = Math.max(1, b.ex-b.sx);
+  const cs = (cv.width - b.pad) / vw;
+  const x = b.sx + Math.floor(((e.clientX - r.left) * (cv.width / r.width) - b.pad) / cs);
+  const y = b.sy + Math.floor(((e.clientY - r.top) * (cv.height / r.height) - b.pad) / cs);
+  if(x < b.sx || x >= b.ex || y < b.sy || y >= b.ey) return;
+  if(!active){
+    const sx = Math.floor(x/S), sy = Math.floor(y/S);
+    if(pending && pending.sx===sx && pending.sy===sy){ active = {sx, sy}; pending = null; }
+    else { pending = {sx, sy}; }
+  } else {
+    const pIdx = D.cells[y*D.w+x];
+    hi = (pIdx < 0 || hi === pIdx) ? null : pIdx;
+  }
+  render();
+});
+backBtn.onclick = () => { active = null; pending = null; render(); };
+clearHiBtn.onclick = () => { hi = null; render(); };
+render();
+</script>
+</body>
+</html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.download = 'cross-stitch-interactive.html';
+    link.href = url;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
   const activeBrandLabel =
     brand === 'DMC' ? paletteStatus : brand === 'COSMO' ? 'COSMO全500色' : 'OLYMPUS全434色';
+
+  const pendingRangeText = pendingSection
+    ? `横 ${pendingSection.sx * SECTION_SIZE + 1}〜${Math.min(
+        gridWidth,
+        (pendingSection.sx + 1) * SECTION_SIZE
+      )}目 / 縦 ${pendingSection.sy * SECTION_SIZE + 1}〜${Math.min(
+        gridHeight,
+        (pendingSection.sy + 1) * SECTION_SIZE
+      )}目`
+    : null;
+
+  const activeRangeText = activeSection
+    ? `横 ${viewBounds.startX + 1}〜${viewBounds.endX}目 / 縦 ${viewBounds.startY + 1}〜${viewBounds.endY}目`
+    : null;
 
   return (
     <div style={{ maxWidth: 1120, margin: '0 auto', padding: '24px 16px 48px', color: '#2b2b2b' }}>
@@ -635,8 +951,8 @@ export default function App() {
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 20 }}>
           <section style={{ backgroundColor: '#ffffff', border: '1px solid #e5ddd0', borderRadius: 12, padding: 18 }}>
             <div className="no-print" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer', marginRight: 4 }}>
                   <input
                     type="checkbox"
                     checked={showSymbols}
@@ -647,7 +963,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setEditMode((v) => !v)}
+                  onClick={() => setToolMode('section')}
                   style={{
                     padding: '6px 12px',
                     borderRadius: 6,
@@ -655,14 +971,54 @@ export default function App() {
                     cursor: 'pointer',
                     fontWeight: 600,
                     fontSize: 13,
-                    backgroundColor: editMode ? '#c45b6d' : '#ede6da',
-                    color: editMode ? '#ffffff' : '#2c4a6e',
+                    backgroundColor: toolMode === 'section' ? '#2c4a6e' : '#ede6da',
+                    color: toolMode === 'section' ? '#ffffff' : '#2c4a6e',
                   }}
                 >
-                  {editMode ? 'ペン修正 ON（ドラッグで塗る）' : 'ペン修正 OFF'}
+                  区画選択
                 </button>
 
-                {editMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('highlight');
+                    setPendingSection(null);
+                  }}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: 'none',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    fontSize: 13,
+                    backgroundColor: toolMode === 'highlight' ? '#2c4a6e' : '#ede6da',
+                    color: toolMode === 'highlight' ? '#ffffff' : '#2c4a6e',
+                  }}
+                >
+                  色ハイライト
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('edit');
+                    setPendingSection(null);
+                  }}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: 'none',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    fontSize: 13,
+                    backgroundColor: toolMode === 'edit' ? '#c45b6d' : '#ede6da',
+                    color: toolMode === 'edit' ? '#ffffff' : '#2c4a6e',
+                  }}
+                >
+                  ペン修正
+                </button>
+
+                {toolMode === 'edit' && (
                   <>
                     <select
                       value={editColor ? editColor.code : '__ERASE__'}
@@ -675,7 +1031,7 @@ export default function App() {
                           setEditColor(found);
                         }
                       }}
-                      style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cfc6b8', fontSize: 13, maxWidth: 220 }}
+                      style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cfc6b8', fontSize: 13, maxWidth: 210 }}
                     >
                       <option value="__ERASE__">消しゴム（背景・刺さない）</option>
                       {sortedEditPalette.map((c) => (
@@ -737,7 +1093,23 @@ export default function App() {
                 )}
               </div>
 
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={handleDownloadHtml}
+                  style={{
+                    padding: '7px 14px',
+                    borderRadius: 6,
+                    border: 'none',
+                    backgroundColor: '#c45b6d',
+                    color: '#ffffff',
+                    fontWeight: 600,
+                    fontSize: 13,
+                    cursor: 'pointer',
+                  }}
+                >
+                  HTMLで保存（操作可）
+                </button>
                 <button
                   type="button"
                   onClick={handleDownloadPng}
@@ -773,6 +1145,69 @@ export default function App() {
               </div>
             </div>
 
+            {(activeSection || pendingSection) && (
+              <div
+                className="no-print"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  marginBottom: 12,
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  backgroundColor: '#fdf2f4',
+                  border: '1px solid #ecc6ce',
+                  fontSize: 13,
+                }}
+              >
+                <span style={{ color: '#9c3a4c', fontWeight: 600 }}>
+                  {activeSection
+                    ? `区画を拡大表示中：${activeRangeText}`
+                    : `選択中の区画：${pendingRangeText}（もう一度タップすると拡大表示します）`}
+                </span>
+                {activeSection ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSection(null);
+                      setPendingSection(null);
+                    }}
+                    style={{
+                      padding: '5px 12px',
+                      borderRadius: 6,
+                      border: 'none',
+                      backgroundColor: '#2c4a6e',
+                      color: '#ffffff',
+                      fontWeight: 600,
+                      fontSize: 12,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    全体表示に戻る
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setPendingSection(null)}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: 6,
+                      border: '1px solid #c45b6d',
+                      backgroundColor: '#ffffff',
+                      color: '#c45b6d',
+                      fontWeight: 600,
+                      fontSize: 12,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    選択を解除
+                  </button>
+                )}
+              </div>
+            )}
+
             <div style={{ overflowX: 'auto', textAlign: 'center' }}>
               <canvas
                 ref={previewCanvasRef}
@@ -784,15 +1219,17 @@ export default function App() {
                   maxWidth: '100%',
                   height: 'auto',
                   border: '1px solid #c7beae',
-                  cursor: editMode ? 'crosshair' : 'pointer',
-                  touchAction: editMode ? 'none' : 'auto',
+                  cursor: toolMode === 'edit' ? 'crosshair' : 'pointer',
+                  touchAction: toolMode === 'edit' ? 'none' : 'auto',
                 }}
               />
             </div>
 
             <p className="no-print" style={{ margin: '10px 0 0', fontSize: 12, color: '#787167' }}>
-              {editMode
+              {toolMode === 'edit'
                 ? 'ペン修正モード中です。マスをクリックまたはドラッグして塗り替えられます。'
+                : toolMode === 'section' && !activeSection
+                ? '10×10マスの区画を1回タップすると赤い枠線が表示されます。同じ区画をもう一度タップすると拡大表示します。'
                 : '図案のマスや下の糸リストをクリックすると、その色だけをハイライト表示します。'}
             </p>
           </section>
