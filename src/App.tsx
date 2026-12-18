@@ -10,6 +10,8 @@ import type { ThreadBrand } from './data/brandConversion';
 import { loadFullDmcPalette, quantizeAndMatchDmc } from './utils/colorMatch';
 import type { BackgroundMode, StitchSummary } from './utils/colorMatch';
 
+type ResizeMode = 'smooth' | 'crisp';
+
 const SYMBOLS = [
   '●', '▲', '■', '◆', '★', '✕', '＋', '○', '△', '□',
   '◇', '☆', '◎', '▽', '▼', '♠', '♣', '♥', '♦', '♪',
@@ -20,6 +22,44 @@ const SYMBOLS = [
 
 function toRgb(c: DmcColor): string {
   return `rgb(${c.r}, ${c.g}, ${c.b})`;
+}
+
+function applySharpen(imageData: ImageData, strength: number): ImageData {
+  if (strength <= 0) return imageData;
+  const { width, height, data } = imageData;
+  const out = new Uint8ClampedArray(data);
+  const amount = strength * 0.45;
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      if (data[idx + 3] < 128) continue;
+
+      const up = ((y - 1) * width + x) * 4;
+      const down = ((y + 1) * width + x) * 4;
+      const left = (y * width + (x - 1)) * 4;
+      const right = (y * width + (x + 1)) * 4;
+
+      if (
+        data[up + 3] < 128 ||
+        data[down + 3] < 128 ||
+        data[left + 3] < 128 ||
+        data[right + 3] < 128
+      ) {
+        continue;
+      }
+
+      for (let ch = 0; ch < 3; ch++) {
+        const center = data[idx + ch];
+        const avgNeighbors =
+          (data[up + ch] + data[down + ch] + data[left + ch] + data[right + ch]) * 0.25;
+        const sharpened = center + (center - avgNeighbors) * amount;
+        out[idx + ch] = Math.max(0, Math.min(255, Math.round(sharpened)));
+      }
+    }
+  }
+
+  return new ImageData(out, width, height);
 }
 
 function recomputeSummaries(cells: (DmcColor | null)[]): StitchSummary[] {
@@ -56,6 +96,8 @@ export default function App() {
   const [strands, setStrands] = useState<2 | 3>(2);
   const [bgMode, setBgMode] = useState<BackgroundMode>('transparent');
   const [brand, setBrand] = useState<ThreadBrand>('DMC');
+  const [resizeMode, setResizeMode] = useState<ResizeMode>('crisp');
+  const [sharpenLevel, setSharpenLevel] = useState<number>(0);
 
   const [dmcPalette, setDmcPalette] = useState<DmcColor[]>(DMC_COLORS);
   const [paletteStatus, setPaletteStatus] = useState<string>('DMC標準63色');
@@ -114,17 +156,22 @@ export default function App() {
       if (!ctx) return;
 
       ctx.clearRect(0, 0, w, h);
+      ctx.imageSmoothingEnabled = resizeMode === 'smooth';
+      if (resizeMode === 'smooth') {
+        ctx.imageSmoothingQuality = 'high';
+      }
       ctx.drawImage(img, 0, 0, w, h);
-      const imageData = ctx.getImageData(0, 0, w, h);
+      const rawImageData = ctx.getImageData(0, 0, w, h);
+      const processed = applySharpen(rawImageData, sharpenLevel);
 
-      const result = quantizeAndMatchDmc(imageData.data, maxColors, activePalette, bgMode);
+      const result = quantizeAndMatchDmc(processed.data, maxColors, activePalette, bgMode);
       setCells(result.cells);
       setSummaries(result.summaries);
       setHistory([]);
       setHighlightedCode(null);
     };
     img.src = imageSrc;
-  }, [imageSrc, gridWidth, maxColors, activePalette, bgMode]);
+  }, [imageSrc, gridWidth, maxColors, activePalette, bgMode, resizeMode, sharpenLevel]);
 
   const symbolMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -503,6 +550,32 @@ export default function App() {
             value={maxColors}
             onChange={(e) => setMaxColors(Number(e.target.value))}
           />
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
+          <strong>縮小のしかた</strong>
+          <select
+            value={resizeMode}
+            onChange={(e) => setResizeMode(e.target.value as ResizeMode)}
+            style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cfc6b8' }}
+          >
+            <option value="crisp">くっきり（アニメ・線画向け）</option>
+            <option value="smooth">なめらか（写真向け）</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
+          <strong>ぼかし除去（くっきり補正）</strong>
+          <select
+            value={sharpenLevel}
+            onChange={(e) => setSharpenLevel(Number(e.target.value))}
+            style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cfc6b8' }}
+          >
+            <option value={0}>なし（そのまま）</option>
+            <option value={1}>弱（自然にくっきり）</option>
+            <option value={2}>中（アニメおすすめ）</option>
+            <option value={3}>強（輪郭を強調）</option>
+          </select>
         </label>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
