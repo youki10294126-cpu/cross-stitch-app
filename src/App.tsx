@@ -32,6 +32,28 @@ function toRgb(c: DmcColor): string {
   return `rgb(${c.r}, ${c.g}, ${c.b})`;
 }
 
+function findClosestThread(r: number, g: number, b: number, palette: DmcColor[]): DmcColor | null {
+  if (palette.length === 0) return null;
+  let best = palette[0];
+  let bestDist = Infinity;
+  for (let i = 0; i < palette.length; i++) {
+    const c = palette[i];
+    const rMean = (r + c.r) * 0.5;
+    const dr = r - c.r;
+    const dg = g - c.g;
+    const db = b - c.b;
+    const d =
+      (2 + rMean / 256) * dr * dr +
+      4 * dg * dg +
+      (2 + (255 - rMean) / 256) * db * db;
+    if (d < bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+  return best;
+}
+
 function applySharpen(imageData: ImageData, strength: number): ImageData {
   if (strength <= 0) return imageData;
   const { width, height, data } = imageData;
@@ -119,11 +141,14 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SectionCoord | null>(null);
 
   const [editColor, setEditColor] = useState<DmcColor | null>(DMC_COLORS[0]);
+  const [eyedropperActive, setEyedropperActive] = useState<boolean>(false);
+  const [pickedNote, setPickedNote] = useState<string>('');
   const [history, setHistory] = useState<(DmcColor | null)[][]>([]);
   const isDrawingRef = useRef<boolean>(false);
   const pushedStrokeHistoryRef = useRef<boolean>(false);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const origCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     loadFullDmcPalette().then((count) => {
@@ -149,6 +174,7 @@ export default function App() {
   useEffect(() => {
     setEditColor(sortedEditPalette[0] ?? null);
     setHighlightedCode(null);
+    setPickedNote('');
   }, [sortedEditPalette]);
 
   useEffect(() => {
@@ -185,6 +211,26 @@ export default function App() {
     };
     img.src = imageSrc;
   }, [imageSrc, gridWidth, maxColors, activePalette, bgMode, resizeMode, sharpenLevel]);
+
+  useEffect(() => {
+    if (toolMode !== 'edit' || !imageSrc) return;
+    const canvas = origCanvasRef.current;
+    if (!canvas) return;
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 220;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const dw = Math.max(1, Math.round(img.width * scale));
+      const dh = Math.max(1, Math.round(img.height * scale));
+      canvas.width = dw;
+      canvas.height = dh;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, dw, dh);
+      ctx.drawImage(img, 0, 0, dw, dh);
+    };
+    img.src = imageSrc;
+  }, [toolMode, imageSrc]);
 
   const symbolMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -332,6 +378,38 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
+  const handleOriginalImagePick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = origCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const px = Math.max(
+      0,
+      Math.min(canvas.width - 1, Math.floor(((e.clientX - rect.left) * canvas.width) / rect.width))
+    );
+    const py = Math.max(
+      0,
+      Math.min(canvas.height - 1, Math.floor(((e.clientY - rect.top) * canvas.height) / rect.height))
+    );
+    const data = ctx.getImageData(px, py, 1, 1).data;
+
+    if (data[3] < 128) {
+      setEditColor(null);
+      setPickedNote('元画像から取得：透明（消しゴム）');
+      setEyedropperActive(false);
+      return;
+    }
+
+    const match = findClosestThread(data[0], data[1], data[2], activePalette);
+    if (match) {
+      setEditColor(match);
+      setPickedNote(`元画像から取得：${formatThreadCode(match.code, brand)}`);
+      setEyedropperActive(false);
+    }
+  };
+
   const getCellCoordsFromEvent = (
     e: React.PointerEvent<HTMLCanvasElement>
   ): { x: number; y: number; idx: number } | null => {
@@ -379,6 +457,17 @@ export default function App() {
     if (!pos) return;
 
     if (toolMode === 'edit') {
+      if (eyedropperActive) {
+        const picked = cells[pos.idx];
+        setEditColor(picked);
+        setPickedNote(
+          picked
+            ? `図案から取得：${formatThreadCode(picked.code, brand)}`
+            : '図案から取得：背景（消しゴム）'
+        );
+        setEyedropperActive(false);
+        return;
+      }
       isDrawingRef.current = true;
       pushedStrokeHistoryRef.current = false;
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -407,7 +496,7 @@ export default function App() {
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (toolMode !== 'edit' || !isDrawingRef.current) return;
+    if (toolMode !== 'edit' || eyedropperActive || !isDrawingRef.current) return;
     const pos = getCellCoordsFromEvent(e);
     if (pos) {
       paintCellAt(pos.idx);
@@ -963,7 +1052,10 @@ render();
 
                 <button
                   type="button"
-                  onClick={() => setToolMode('section')}
+                  onClick={() => {
+                    setToolMode('section');
+                    setEyedropperActive(false);
+                  }}
                   style={{
                     padding: '6px 12px',
                     borderRadius: 6,
@@ -983,6 +1075,7 @@ render();
                   onClick={() => {
                     setToolMode('highlight');
                     setPendingSection(null);
+                    setEyedropperActive(false);
                   }}
                   style={{
                     padding: '6px 12px',
@@ -1017,61 +1110,6 @@ render();
                 >
                   ペン修正
                 </button>
-
-                {toolMode === 'edit' && (
-                  <>
-                    <select
-                      value={editColor ? editColor.code : '__ERASE__'}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val === '__ERASE__') {
-                          setEditColor(null);
-                        } else {
-                          const found = sortedEditPalette.find((c) => c.code === val) ?? null;
-                          setEditColor(found);
-                        }
-                      }}
-                      style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cfc6b8', fontSize: 13, maxWidth: 210 }}
-                    >
-                      <option value="__ERASE__">消しゴム（背景・刺さない）</option>
-                      {sortedEditPalette.map((c) => (
-                        <option key={c.code} value={c.code}>
-                          {formatThreadCode(c.code, brand)}
-                        </option>
-                      ))}
-                    </select>
-
-                    {editColor && (
-                      <span
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: 4,
-                          backgroundColor: toRgb(editColor),
-                          border: '1px solid #888',
-                          display: 'inline-block',
-                        }}
-                      />
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={handleUndo}
-                      disabled={history.length === 0}
-                      style={{
-                        padding: '6px 10px',
-                        borderRadius: 6,
-                        border: '1px solid #cfc6b8',
-                        backgroundColor: '#ffffff',
-                        cursor: history.length === 0 ? 'not-allowed' : 'pointer',
-                        opacity: history.length === 0 ? 0.5 : 1,
-                        fontSize: 13,
-                      }}
-                    >
-                      1つ戻す ({history.length})
-                    </button>
-                  </>
-                )}
 
                 {highlightedCode && (
                   <button
@@ -1144,6 +1182,132 @@ render();
                 </button>
               </div>
             </div>
+
+            {toolMode === 'edit' && (
+              <div
+                className="no-print"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 14,
+                  marginBottom: 14,
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#faf7f2',
+                  border: '1px solid #e5ddd0',
+                }}
+              >
+                {imageSrc && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'center' }}>
+                    <span style={{ fontSize: 11, color: '#2c4a6e', fontWeight: 700 }}>
+                      元のイラスト（クリックで色取得）
+                    </span>
+                    <canvas
+                      ref={origCanvasRef}
+                      onClick={handleOriginalImagePick}
+                      style={{
+                        border: '2px solid #2c4a6e',
+                        borderRadius: 6,
+                        cursor: 'crosshair',
+                        backgroundColor: '#ffffff',
+                        maxWidth: 200,
+                        height: 'auto',
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 260px' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                    <select
+                      value={editColor ? editColor.code : '__ERASE__'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPickedNote('');
+                        if (val === '__ERASE__') {
+                          setEditColor(null);
+                        } else {
+                          const found = sortedEditPalette.find((c) => c.code === val) ?? null;
+                          setEditColor(found);
+                        }
+                      }}
+                      style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cfc6b8', fontSize: 13, maxWidth: 210 }}
+                    >
+                      <option value="__ERASE__">消しゴム（背景・刺さない）</option>
+                      {sortedEditPalette.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {formatThreadCode(c.code, brand)}
+                        </option>
+                      ))}
+                    </select>
+
+                    <span
+                      style={{
+                        width: 26,
+                        height: 26,
+                        borderRadius: 6,
+                        backgroundColor: editColor ? toRgb(editColor) : '#f3efe6',
+                        border: '1px solid #888',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: 11,
+                        color: '#666',
+                      }}
+                      title={editColor ? formatThreadCode(editColor.code, brand) : '消しゴム'}
+                    >
+                      {editColor ? '' : '消'}
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => setEyedropperActive((v) => !v)}
+                      style={{
+                        padding: '6px 12px',
+                        borderRadius: 6,
+                        border: '1px solid #2c4a6e',
+                        backgroundColor: eyedropperActive ? '#2c4a6e' : '#ffffff',
+                        color: eyedropperActive ? '#ffffff' : '#2c4a6e',
+                        cursor: 'pointer',
+                        fontWeight: 600,
+                        fontSize: 13,
+                      }}
+                    >
+                      {eyedropperActive ? '図案スポイト中…' : '図案スポイト'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleUndo}
+                      disabled={history.length === 0}
+                      style={{
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        border: '1px solid #cfc6b8',
+                        backgroundColor: '#ffffff',
+                        cursor: history.length === 0 ? 'not-allowed' : 'pointer',
+                        opacity: history.length === 0 ? 0.5 : 1,
+                        fontSize: 13,
+                      }}
+                    >
+                      1つ戻す ({history.length})
+                    </button>
+                  </div>
+
+                  <div style={{ fontSize: 12, color: '#6b655c' }}>
+                    {eyedropperActive
+                      ? '図案のマスをタップすると、そのマスの糸色をコピーします。'
+                      : '左の元イラストをクリックすると、一番近い糸番号を自動で選びます。'}
+                    {pickedNote && (
+                      <span style={{ marginLeft: 8, color: '#c45b6d', fontWeight: 700 }}>
+                        {pickedNote}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {(activeSection || pendingSection) && (
               <div
@@ -1219,15 +1383,17 @@ render();
                   maxWidth: '100%',
                   height: 'auto',
                   border: '1px solid #c7beae',
-                  cursor: toolMode === 'edit' ? 'crosshair' : 'pointer',
-                  touchAction: toolMode === 'edit' ? 'none' : 'auto',
+                  cursor: toolMode === 'edit' ? (eyedropperActive ? 'copy' : 'crosshair') : 'pointer',
+                  touchAction: toolMode === 'edit' && !eyedropperActive ? 'none' : 'auto',
                 }}
               />
             </div>
 
             <p className="no-print" style={{ margin: '10px 0 0', fontSize: 12, color: '#787167' }}>
               {toolMode === 'edit'
-                ? 'ペン修正モード中です。マスをクリックまたはドラッグして塗り替えられます。'
+                ? eyedropperActive
+                  ? 'スポイト中です。図案のマスをタップして色を取得してください。'
+                  : 'ペン修正モード中です。マスをクリックまたはドラッグして塗り替えられます。'
                 : toolMode === 'section' && !activeSection
                 ? '10×10マスの区画を1回タップすると赤い枠線が表示されます。同じ区画をもう一度タップすると拡大表示します。'
                 : '図案のマスや下の糸リストをクリックすると、その色だけをハイライト表示します。'}
